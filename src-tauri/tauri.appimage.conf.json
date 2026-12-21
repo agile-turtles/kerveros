@@ -1,0 +1,7 @@
+{
+  "bundle": {
+    "resources": {
+      "target/notices/LINUX-SYSTEM-LIBRARIES.txt": "LINUX-SYSTEM-LIBRARIES.txt"
+    }
+  }
+}

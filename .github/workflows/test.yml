@@ -1,0 +1,121 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "marketing/**"
+      - "LICENSE"
+      - "EULA.md"
+      - ".gitignore"
+  pull_request:
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "marketing/**"
+      - "LICENSE"
+      - "EULA.md"
+      - ".gitignore"
+  # The release workflow runs these tests on the commit it builds.
+  workflow_call:
+
+# Cancel any in-flight Test run for the same ref when a new commit lands.
+# Avoids stacking 35-minute jobs behind each other on rapid push.
+concurrency:
+  # In a workflow_call, github.* is the caller's context: the workflow name
+  # keeps a release's test run apart from the push run on the same ref.
+  group: test-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  KERVEROS_SENTRY_DSN: ""
+  # Full debuginfo makes each integration-test binary (tauri + aws-sdk-s3
+  # statically linked) huge. After the 2026-10-02 dependency upgrade the
+  # runner's linker died with SIGBUS, the usual sign of the runner running
+  # out of disk. File/line tables keep backtraces readable at a fraction of
+  # the size.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  unit:
+    name: Unit tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri -> target
+          prefix-key: v2
+          shared-key: kerveros-tests
+      - name: Linux deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libssl-dev
+      # Dev profile, not --release: tests have no perf-critical paths, and
+      # release builds add ~3-5x compile time with no correctness benefit.
+      - name: Cargo unit tests (lib)
+        working-directory: src-tauri
+        run: cargo test --lib
+      - name: Setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 26
+          cache: npm
+      - name: Frontend deps
+        run: npm ci
+      - name: Vitest (TS unit tests and the release scripts)
+        run: npm run test
+      # Fails on a dependency under a license that cannot ship with
+      # GPL-3.0-or-later (scripts/release/notices.mjs ALLOWED).
+      - name: License allow-list
+        run: node scripts/release/notices.mjs "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt"
+      - name: TypeScript typecheck
+        run: npx tsc --noEmit
+
+  integration:
+    name: Integration tests (S3 via versitygw)
+    # S3-backed integration tests (testcontainers starts versity/versitygw,
+    # see src-tauri/tests/common/mod.rs) run on pushes to main and for the
+    # release workflow. PRs run unit tests only.
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri -> target
+          prefix-key: v2
+          shared-key: kerveros-tests
+      - name: Linux deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libssl-dev
+      - name: Confirm Docker is available (and free disk)
+        run: |
+          docker version
+          df -h /
+      # Single cargo test invocation runs all integration binaries in
+      # sequence using the existing target cache.
+      - name: Sync engine integration tests
+        working-directory: src-tauri
+        run: |
+          cargo test --test sync_roundtrip \
+                      --test sync_locking \
+                      --test sync_recovery \
+                      --test sync_idempotency \
+                      --test sync_safety \
+                      --test audit2_security \
+                      --test audit2_sync \
+                      --test integration_test \
+                      -- --nocapture

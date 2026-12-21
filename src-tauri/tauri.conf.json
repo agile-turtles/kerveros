@@ -1,0 +1,54 @@
+{
+  "$schema": "https://raw.githubusercontent.com/nicknisi/tauri-v2-schema/main/schema.json",
+  "productName": "Kerveros",
+  "version": "2.0.0",
+  "identifier": "gr.agileturtles.kerveros",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Kerveros",
+        "width": 1200,
+        "height": 800,
+        "minWidth": 800,
+        "minHeight": 600
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self' data:; img-src 'self' data: blob:; connect-src ipc: http://ipc.localhost https://ipc.localhost https://*.ingest.sentry.io https://*.ingest.us.sentry.io https://*.ingest.de.sentry.io https://api.pwnedpasswords.com"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "license": "GPL-3.0-or-later",
+    "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "macOS": {
+      "entitlements": "entitlements.plist",
+      "minimumSystemVersion": "11.0"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "active": true,
+      "endpoints": ["https://kerveros.agileturtles.gr/latest.json"],
+      "dialog": false,
+      "requireSignedVersion": true,
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDIyMzg0QTRBQUNFRTdBMzgKUldRNGV1NnNTa280SXZhM1JaZ2xPUzZFNGF4RjFPRGNIdWFlMnBBOFlFaTRiNVhVenFBMkdvNC8K"
+    },
+    "shell": {
+      "open": "https://(kerveros\\.agileturtles\\.gr|github\\.com/agile-turtles/kerveros|www\\.tigrisdata\\.com|www\\.backblaze\\.com|aws\\.amazon\\.com|min\\.io)(/([A-Za-z0-9_~#?=&-][A-Za-z0-9._~#?=&-]*)?)*"
+    }
+  }
+}

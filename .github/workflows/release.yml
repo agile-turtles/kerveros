@@ -1,0 +1,298 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Release: build every bundle, then sign and publish them in a separate job.
+#
+# - The build jobs hold no signing key and only read the repo. They build with
+#   src-tauri/tauri.release.conf.json (updater artifacts, license notices),
+#   which needs some key, so they sign with a throwaway key that nothing
+#   trusts. Build code (npm and cargo dependencies) never sees the real key.
+# - The sign job runs no build code: `npm ci --ignore-scripts` only puts the
+#   lockfile-pinned Tauri CLI on disk. It re-signs every updater bundle with
+#   the real key, binds each signature to the version, checks each against
+#   the pinned key id, signs the SHA-256 sums and creates a draft release.
+#   It uses the `release` environment, which only `v*` tags may use, and holds
+#   TAURI_UPDATER_PRIVATE_KEY and TAURI_UPDATER_KEY_PASSWORD.
+# - No latest.json goes on the GitHub release: 1.1.x installs poll
+#   github.com/agile-turtles/kerveros/releases/latest/download/latest.json,
+#   and they keep getting a 404 (manual reinstall). The download site
+#   (kerveros.agileturtles.gr) serves the real latest.json.
+#
+# A manual run (workflow_dispatch) is a dry run: it runs the tests, builds and
+# collects every bundle, and signs, uploads and publishes nothing.
+#
+# Every action is pinned to a commit and the container to a digest: a moved
+# tag must not reach a job that builds or signs a release.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Version gate
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 26
+      - id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$REF_TYPE" = tag ]; then
+            tag="$REF_NAME"
+          else
+            tag="v$(node -p 'require("./package.json").version')"
+          fi
+          node scripts/release/check-version.mjs "$tag"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+
+  # The full Test workflow (unit, license allow-list, S3 integration) on the
+  # released commit: a tag on a red commit builds nothing.
+  tests:
+    name: Tests
+    needs: check
+    permissions:
+      contents: read
+    uses: ./.github/workflows/test.yml
+
+  build-linux:
+    name: Build (Linux x86_64)
+    needs: [check, tests]
+    runs-on: ubuntu-24.04
+    # Ubuntu 22.04 sets the glibc floor (2.35) of the AppImage and the .deb.
+    container: ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
+    permissions:
+      contents: read
+    env:
+      # No FUSE in a container: linuxdeploy and its plugins unpack themselves.
+      APPIMAGE_EXTRACT_AND_RUN: "1"
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - name: System packages
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential ca-certificates curl file git xdg-utils \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+            libssl-dev patchelf
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 26
+      - run: npm ci
+      - name: License notices
+        run: node scripts/release/notices.mjs src-tauri/target/notices/THIRD-PARTY-NOTICES.txt
+      - name: Throwaway signing key
+        run: |
+          npx tauri signer generate --ci -w "$RUNNER_TEMP/throwaway.key" < /dev/null > /dev/null
+          echo "TAURI_SIGNING_PRIVATE_KEY=$(cat "$RUNNER_TEMP/throwaway.key")" >> "$GITHUB_ENV"
+          echo "TAURI_SIGNING_PRIVATE_KEY_PASSWORD=" >> "$GITHUB_ENV"
+      # The Sentry token reaches only the frontend build, and only on a tag
+      # push: cargo build scripts never see it, and a dry run uploads nothing.
+      # The app build then skips the frontend (tauri.prebuilt.conf.json).
+      - name: Frontend
+        env:
+          VITE_KERVEROS_SENTRY_DSN: ${{ secrets.KERVEROS_SENTRY_DSN }}
+          SENTRY_ORG: ${{ secrets.SENTRY_ORG }}
+          SENTRY_PROJECT: ${{ secrets.SENTRY_PROJECT }}
+          SENTRY_AUTH_TOKEN: ${{ github.event_name == 'push' && secrets.SENTRY_AUTH_TOKEN || '' }}
+          NODE_ENV: production
+        run: npm run build
+      - name: No source maps in the app
+        run: if find dist -name '*.map' | grep .; then exit 1; fi
+      - name: App
+        env:
+          KERVEROS_SENTRY_DSN: ${{ secrets.KERVEROS_SENTRY_DSN }}
+        run: >-
+          npm run tauri build -- --bundles deb,appimage
+          --config src-tauri/tauri.release.conf.json
+          --config src-tauri/tauri.prebuilt.conf.json
+      # The AppImage carries Ubuntu's WebKitGTK, GTK, GLib and more, so it
+      # also carries their licenses and the source offer. The first bundle
+      # shows which files it takes; the second adds the notices to it.
+      - name: Notices for the Ubuntu files in the AppImage
+        run: |
+          appimage="$PWD/src-tauri/target/release/bundle/appimage/Kerveros_${VERSION}_amd64.AppImage"
+          notices="$PWD/src-tauri/target/notices/LINUX-SYSTEM-LIBRARIES.txt"
+          mkdir -p "$RUNNER_TEMP/appimage" && cd "$RUNNER_TEMP/appimage"
+          "$appimage" --appimage-extract > /dev/null
+          node "$GITHUB_WORKSPACE/scripts/release/linux-notices.mjs" squashfs-root "$VERSION" "$notices"
+          rm -rf squashfs-root
+      - name: AppImage with the notices
+        run: >-
+          npm run tauri bundle -- --bundles appimage
+          --config src-tauri/tauri.release.conf.json
+          --config src-tauri/tauri.appimage.conf.json
+          --config src-tauri/tauri.prebuilt.conf.json
+      - name: The AppImage carries the notices
+        run: |
+          cd "$RUNNER_TEMP/appimage"
+          "$GITHUB_WORKSPACE/src-tauri/target/release/bundle/appimage/Kerveros_${VERSION}_amd64.AppImage" --appimage-extract > /dev/null
+          for f in LICENSE.txt THIRD-PARTY-NOTICES.txt LINUX-SYSTEM-LIBRARIES.txt; do
+            test -s "squashfs-root/usr/lib/Kerveros/$f" || { echo "missing $f"; exit 1; }
+          done
+          rm -rf squashfs-root
+      - name: Collect
+        run: node scripts/release/bundles.mjs collect linux "$VERSION" out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: bundles-linux
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+
+  build:
+    name: Build (${{ matrix.label }})
+    needs: [check, tests]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            label: macOS universal
+            platform: macos
+            args: --target universal-apple-darwin --bundles app,dmg
+            rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
+          - os: windows-latest
+            label: Windows x86_64
+            platform: windows
+            args: --bundles msi,nsis
+            rust-targets: ""
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: ${{ matrix.rust-targets }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 26
+      - run: npm ci
+      - name: License notices
+        run: node scripts/release/notices.mjs src-tauri/target/notices/THIRD-PARTY-NOTICES.txt
+      - name: Throwaway signing key
+        run: |
+          npx tauri signer generate --ci -w "$RUNNER_TEMP/throwaway.key" < /dev/null > /dev/null
+          echo "TAURI_SIGNING_PRIVATE_KEY=$(cat "$RUNNER_TEMP/throwaway.key")" >> "$GITHUB_ENV"
+          echo "TAURI_SIGNING_PRIVATE_KEY_PASSWORD=" >> "$GITHUB_ENV"
+      # The Sentry token reaches only the frontend build, and only on a tag
+      # push: cargo build scripts never see it, and a dry run uploads nothing.
+      # The app build then skips the frontend (tauri.prebuilt.conf.json).
+      - name: Frontend
+        env:
+          VITE_KERVEROS_SENTRY_DSN: ${{ secrets.KERVEROS_SENTRY_DSN }}
+          SENTRY_ORG: ${{ secrets.SENTRY_ORG }}
+          SENTRY_PROJECT: ${{ secrets.SENTRY_PROJECT }}
+          SENTRY_AUTH_TOKEN: ${{ github.event_name == 'push' && secrets.SENTRY_AUTH_TOKEN || '' }}
+          NODE_ENV: production
+        run: npm run build
+      - name: No source maps in the app
+        run: if find dist -name '*.map' | grep .; then exit 1; fi
+      - name: App
+        env:
+          KERVEROS_SENTRY_DSN: ${{ secrets.KERVEROS_SENTRY_DSN }}
+          ARGS: ${{ matrix.args }}
+        run: |
+          # shellcheck disable=SC2086 # $ARGS is split into words on purpose
+          npm run tauri build -- $ARGS --config src-tauri/tauri.release.conf.json \
+            --config src-tauri/tauri.prebuilt.conf.json
+      # OS code signing (Authenticode, Apple) is off. If it is ever added, it
+      # signs here, before Collect: the sign job's updater signature must
+      # cover the final installer bytes.
+      - name: Collect
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: node scripts/release/bundles.mjs collect "$PLATFORM" "$VERSION" out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: bundles-${{ matrix.platform }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+
+  sign:
+    name: Sign and draft the release
+    needs: [check, build-linux, build]
+    # A manual run started on a tag ref is still a dry run.
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 26
+      - name: Pinned Tauri CLI (no install scripts run)
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      # Each artifact lands in its own folder (artifacts/bundles-<platform>),
+      # and gather takes only that platform's files from it.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: bundles-*
+          path: artifacts
+      - name: Gather
+        run: node scripts/release/bundles.mjs gather artifacts "$VERSION" release
+      - name: Sign
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_UPDATER_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_UPDATER_KEY_PASSWORD }}
+        run: node scripts/release/sign-bundles.mjs release "$VERSION"
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          sums="Kerveros_${VERSION}_SHA256SUMS.txt"
+          cat > notes.md <<EOF
+          See CHANGELOG.md.
+
+          To verify a download, put it next to \`$sums\` and \`$sums.sig\`, then run (minisign, key id 22384A4AACEE7A38):
+
+          \`\`\`
+          base64 -d $sums.sig > sums.minisig
+          minisign -Vm $sums -x sums.minisig -P RWQ4eu6sSko4Iva3RZglOS6E4axF1ODcHuae2pA8YEi4b5XUzqA2Go4/
+          sha256sum --ignore-missing -c $sums
+          \`\`\`
+          EOF
+          gh release create "$TAG" release/* \
+            --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "Kerveros $TAG" --notes-file notes.md
