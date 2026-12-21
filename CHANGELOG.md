@@ -2,7 +2,7 @@
 
 All notable changes to Kerveros are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.0.0] — 2026-12-21
 
 Kerveros is free and open source under the GNU GPL, version 3 or later. This release also fixes every defect that two full audits of the app found.
 
